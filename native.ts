@@ -1,0 +1,123 @@
+/*
+ * FakeRPC : partie native (process principal, pas de CORS).
+ * Lit les balises meta publiques d'une page open.spotify.com/track/<id>
+ * pour reproduire une vraie activité Spotify (titre, artistes + ID,
+ * album + ID, pochette, durée).
+ */
+
+export interface SpotifyTrackMeta {
+    trackId: string;
+    title: string;
+    /** Comme Discord : noms séparés par "; " */
+    artists: string;
+    artistIds: string[];
+    albumName: string;
+    albumId: string;
+    imageHash: string;
+    durationMs: number;
+}
+
+// UA de robot d'aperçu : Spotify renvoie alors les balises meta.
+// Avec un UA de navigateur complet, il sert une page JS vide.
+const BOT_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)";
+
+const decode = (s: string) => s
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&quot;/g, "\"")
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+
+function metas(html: string, key: string): string[] {
+    const out: string[] = [];
+    const re = /<meta\s+(?:property|name)="([^"]+)"\s+content="([^"]*)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html))) if (m[1] === key) out.push(decode(m[2]));
+    return out;
+}
+
+// Liens courts de partage (spotify.link/..., spotify.app.link/...) : on suit
+// la redirection jusqu'au lien open.spotify.com/track/<id>.
+export async function resolveSpotifyLink(_: unknown, url: string): Promise<string | null> {
+    try {
+        if (!/^https?:\/\/([a-z0-9-]+\.)*(spotify\.link|spotify\.app\.link)\//i.test(url)) return null;
+        const res = await fetch(url, { redirect: "follow", headers: { "User-Agent": BOT_UA } });
+        const finalUrl = res.url;
+        if (/open\.spotify\.com\/(intl-[a-z-]+\/)?track\/[A-Za-z0-9]{22}/i.test(finalUrl)) return finalUrl;
+        // Certains liens courts renvoient une page avec le vrai lien dedans
+        const html = await res.text();
+        return html.match(/https:\/\/open\.spotify\.com\/(?:intl-[a-z-]+\/)?track\/[A-Za-z0-9]{22}/i)?.[0] ?? null;
+    } catch {
+        return null;
+    }
+}
+
+// Image d'une page Spotify (playlist, album, morceau, artiste...) en
+// « spotify:<hash> ». Astuce : une image perso mise sur une playlist est
+// hébergée par Spotify (i.scdn.co), donc devient une vraie pochette.
+export async function fetchSpotifyImage(_: unknown, url: string): Promise<{ hash: string; title: string; } | { error: string; }> {
+    try {
+        url = url.trim();
+        if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+        if (/(spotify\.link|spotify\.app\.link)\//i.test(url)) {
+            const res = await fetch(url, { redirect: "follow", headers: { "User-Agent": BOT_UA } });
+            url = /open\.spotify\.com\//i.test(res.url) ? res.url : (await res.text()).match(/https:\/\/open\.spotify\.com\/[^"'\s<>]+/i)?.[0] ?? url;
+        }
+        const m = url.match(/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album|track|artist|show|episode)\/([A-Za-z0-9]{22})/i);
+        if (!m) return { error: "Lien Spotify non reconnu (playlist, album ou morceau)" };
+        const res = await fetch(`https://open.spotify.com/${m[1]}/${m[2]}`, { headers: { "User-Agent": BOT_UA } });
+        if (!res.ok) return { error: `Spotify a répondu ${res.status}` };
+        const html = await res.text();
+        const image = metas(html, "og:image")[0] ?? "";
+        const title = metas(html, "og:title")[0] ?? "";
+        const hash = image.match(/i\.scdn\.co\/image\/([a-f0-9]+)/i)?.[1];
+        if (hash) return { hash, title };
+        if (/mosaic\.scdn\.co/i.test(image))
+            return { error: "Cette playlist n'a pas d'image perso (mosaïque auto) : ajoute-lui une image dans Spotify" };
+        return { error: "Pas d'image Spotify sur cette page" };
+    } catch (e) {
+        return { error: String(e) };
+    }
+}
+
+export async function fetchSpotifyTrack(_: unknown, trackId: string): Promise<SpotifyTrackMeta | { error: string; }> {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return { error: "ID de morceau invalide" };
+    try {
+        const res = await fetch(`https://open.spotify.com/track/${trackId}`, {
+            headers: {
+                "User-Agent": BOT_UA,
+                "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8"
+            }
+        });
+        if (!res.ok) return { error: `Spotify a répondu ${res.status}` };
+        const html = await res.text();
+
+        const title = metas(html, "og:title")[0] ?? "";
+        const desc = (metas(html, "og:description")[0] ?? "").split(" · ");
+        const artistIds = metas(html, "music:musician").map(u => u.split("/artist/")[1]?.split(/[?/]/)[0] ?? "").filter(Boolean);
+        const artistNames = (metas(html, "music:musician_description")[0] ?? desc[0] ?? "").split(", ");
+        const albumId = metas(html, "music:album")[0]?.split("/album/")[1]?.split(/[?/]/)[0] ?? "";
+        const image = metas(html, "og:image")[0] ?? "";
+        const duration = parseFloat(metas(html, "music:duration")[0] ?? "0") || 0;
+
+        if (!title) return { error: "Morceau introuvable" };
+
+        // Discord sépare les artistes par "; ". Si un nom contient une
+        // virgule, le découpage ne colle plus aux ID : on garde le texte brut.
+        const artists = artistNames.length === artistIds.length ? artistNames.join("; ") : artistNames.join(", ");
+        return {
+            trackId,
+            title,
+            artists,
+            artistIds: artistIds.slice(0, 5),
+            albumName: desc.length >= 3 ? desc[1] : "",
+            albumId,
+            imageHash: image.match(/\/image\/([a-f0-9]+)/i)?.[1] ?? "",
+            durationMs: Math.round(duration * 1000)
+        };
+    } catch (e) {
+        return { error: String(e) };
+    }
+}
