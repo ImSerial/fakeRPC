@@ -144,8 +144,8 @@ interface FieldDef { key: FieldKey; label: string; ph: string; required?: boolea
 const F = {
     details: (label = "Ligne 1"): FieldDef => ({ key: "details", label, ph: "Optionnel" }),
     state: (label = "Ligne 2"): FieldDef => ({ key: "state", label, ph: "Optionnel" }),
-    image: (label = "Grande image"): FieldDef => ({ key: "image", label, ph: "Lien direct (i.imgur.com/...)" }),
-    smallImage: { key: "smallImage", label: "Petite image", ph: "Optionnel" } as FieldDef,
+    image: (label = "Grande image"): FieldDef => ({ key: "image", label, ph: "Lien de l'image ou de sa page (tout site)" }),
+    smallImage: { key: "smallImage", label: "Petite image", ph: "Lien d'image (optionnel)" } as FieldDef,
     elapsed: { key: "elapsed", label: "Écoulé", ph: "mm:ss", mono: true } as FieldDef,
     duration: (label = "Durée totale"): FieldDef => ({ key: "duration", label, ph: "mm:ss", mono: true })
 };
@@ -194,7 +194,7 @@ const PRESET_META: Record<PresetKey, PresetMeta> = {
         color: "#1DB954",
         text: [F.details("Morceau"), F.state("Artiste(s)")],
         media: [
-            { key: "image", label: "Pochette", ph: "Lien d'une playlist Spotify, ou lien direct", full: true },
+            { key: "image", label: "Pochette", ph: "Playlist Spotify, ou image de n'importe quel site", full: true },
             F.elapsed,
             F.duration("Durée (lue sur Spotify)")
         ],
@@ -320,15 +320,24 @@ const assetCache = new Map<string, string>();
 
 // Un seul message par lien (applyAll reconstruit tout à chaque modif)
 const failedImages = new Set<string>();
-function imageFailed(key: string) {
-    console.warn("[FakeRPC] image non chargée :", key);
+function imageFailed(key: string, reason: string) {
+    console.warn("[FakeRPC] image non chargée :", key, reason);
     if (failedImages.has(key)) return;
     failedImages.add(key);
-    showToast({ text: "Image non chargée : il faut le lien DIRECT de l'image (clic droit > Copier l'adresse de l'image).", variant: "critical" });
+    showToast({ text: `Image non chargée (${reason}). Mets le lien de l'image, ou d'une page publique qui la montre.`, variant: "critical" });
 }
 
-// Le proxy d'images de Discord a besoin du lien DIRECT vers l'image.
-// imgur.com/abc (page) → i.imgur.com/abc.png ; i.imgur.com/abc → + .png
+// Les liens de pièces jointes Discord sont signés et expirent (~24 h) :
+// l'image disparaîtra alors chez les autres.
+const warnedExpiring = new Set<string>();
+function warnExpiring(url: string) {
+    if (!/^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\/attachments\//i.test(url) || !/[?&]ex=/.test(url)) return;
+    if (warnedExpiring.has(url)) return;
+    warnedExpiring.add(url);
+    showToast({ text: "Lien de pièce jointe Discord : il expire au bout d'environ 24 h. Prends plutôt un autre hébergeur.", variant: "critical" });
+}
+
+// imgur.com/abc (page) → i.imgur.com/abc.png directement, sans requête
 function directImageUrl(u: string): string {
     u = u.trim();
     const page = u.match(/^(?:https?:\/\/)?(?:www\.|m\.)?imgur\.com\/([A-Za-z0-9]{5,10})(?:[?#].*)?$/i);
@@ -338,24 +347,37 @@ function directImageUrl(u: string): string {
     return /^[a-z]+:\/\//i.test(u) || !/^[\w.-]+\.[a-z]{2,}\//i.test(u) ? u : "https://" + u;
 }
 
+// Images de n'importe quel site : lien direct, ou lien de page (son
+// image principale est retrouvée par native.ts), puis passage par le proxy
+// d'images de Discord (mp:external/...).
 async function getAsset(key: string, appId: string): Promise<string | undefined> {
     if (!key) return undefined;
     // Déjà un asset résolu (mp:, spotify:, youtube:, twitch:) : tel quel
     if (/^(mp|spotify|youtube|twitch):/i.test(key)) return key;
-    key = directImageUrl(key);
-    if (/imgur\.com\/(a|gallery)\//i.test(key))
-        showToast({ text: "Lien d'album imgur : ouvre l'image, clic droit > Copier l'adresse de l'image.", variant: "critical" });
-    const cacheKey = `${appId}|${key}`;
+    const original = key.trim();
+    const cacheKey = `${appId}|${original}`;
     const cached = assetCache.get(cacheKey);
     if (cached) return cached;
+    let url = directImageUrl(original);
+    if (/^https?:\/\//i.test(url)) {
+        warnExpiring(url);
+        if (Native && !/^https:\/\/i\.imgur\.com\//i.test(url)) {
+            const res = await Native.resolveImageUrl(url);
+            if ("error" in res) {
+                imageFailed(original, res.error);
+                return undefined;
+            }
+            url = res.url;
+        }
+    }
     try {
-        const id = (await ApplicationAssetUtils.fetchAssetIds(appId, [key]))[0];
+        const id = (await ApplicationAssetUtils.fetchAssetIds(appId, [url]))[0];
         if (id) assetCache.set(cacheKey, id);
-        else imageFailed(key);
+        else imageFailed(original, "Discord a refusé l'image");
         return id;
     } catch (e) {
         console.error("[FakeRPC] asset", e);
-        imageFailed(key);
+        imageFailed(original, "Discord a refusé l'image");
         return undefined;
     }
 }
@@ -501,7 +523,7 @@ function clampActivity(act: any) {
     for (const k of ["large_image", "small_image"]) {
         if (typeof a[k] === "string" && a[k].length > 313) {
             console.warn(`[FakeRPC] ${k} trop long (${a[k].length} > 313), retiré :`, a[k]);
-            showToast({ text: "Lien d'image trop long pour Discord : prends un lien plus court (imgur...).", variant: "critical" });
+            showToast({ text: "Lien d'image trop long pour Discord (313 caractères max) : prends un lien plus court.", variant: "critical" });
             delete a[k];
         }
     }
@@ -596,7 +618,7 @@ function checkSpotify() {
 }
 
 // Pochette : Spotify (spotify:<hash>, hash, i.scdn.co) ou n'importe quelle
-// image (imgur, discord...) via le proxy d'images de Discord (mp:external)
+// image de n'importe quel site via le proxy d'images de Discord (mp:external)
 async function resolveCover(image: string): Promise<string | undefined> {
     return spotifyCover(image) ?? await getAsset(image, ASSET_APP_ID);
 }
@@ -624,7 +646,7 @@ async function buildRealSpotify(p: Profile): Promise<any> {
     const cover = await resolveCover(p.image);
     if (cover) act.assets.large_image = cover;
     else if (p.image.trim())
-        console.warn("[FakeRPC] pochette non résolue (lien direct vers l'image requis) :", p.image);
+        console.warn("[FakeRPC] pochette non résolue :", p.image);
     if (meta.albumName) act.assets.large_text = meta.albumName;
 
     // Repli si le serveur refuse la version complète (voir checkSpotify)
@@ -759,7 +781,7 @@ function applyAll(resetTimers = false, onlyTimer?: PresetKey) {
     if (onlyTimer) anchors.delete(onlyTimer);
     const profiles = getProfiles();
     const names = uniqueNames(profiles);
-    for (const preset of PRESETS) applyPreset(preset, names[preset]);
+    return Promise.all(PRESETS.map(preset => applyPreset(preset, names[preset])));
 }
 
 function redispatchAll() {
@@ -868,10 +890,12 @@ function Warn({ children }: { children: ReactNode; }) {
 }
 
 // Saisie fluide : état local, enregistré à la sortie du champ ou sur Entrée
-function BlurInput({ initialValue, placeholder, onCommit, mono, ok, label, type = "text", maxLength }: {
+function BlurInput({ initialValue, placeholder, onCommit, onDraft, mono, ok, label, type = "text", maxLength }: {
     initialValue: string;
     placeholder: string;
     onCommit(value: string): void;
+    /** Valeur en cours de frappe, pour l'aperçu (undefined = plus de brouillon) */
+    onDraft?(value: string | undefined): void;
     mono?: boolean;
     ok?: boolean;
     label?: string;
@@ -889,6 +913,7 @@ function BlurInput({ initialValue, placeholder, onCommit, mono, ok, label, type 
     const commit = () => {
         focused.current = false;
         if (value !== initialValue) setTimeout(() => onCommit(value), 0);
+        else onDraft?.(undefined);
     };
     return (
         <input
@@ -899,7 +924,7 @@ function BlurInput({ initialValue, placeholder, onCommit, mono, ok, label, type 
             value={value}
             maxLength={maxLength}
             spellCheck={false}
-            onChange={e => setValue(e.currentTarget.value)}
+            onChange={e => { setValue(e.currentTarget.value); onDraft?.(e.currentTarget.value); }}
             onFocus={() => { focused.current = true; }}
             onBlur={commit}
             onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
@@ -907,14 +932,20 @@ function BlurInput({ initialValue, placeholder, onCommit, mono, ok, label, type 
     );
 }
 
-function Field({ def, value, onCommit, ok }: { def: FieldDef; value: string; onCommit(v: string): void; ok?: boolean; }) {
+function Field({ def, value, onCommit, onDraft, ok }: {
+    def: FieldDef;
+    value: string;
+    onCommit(v: string): void;
+    onDraft?(v: string | undefined): void;
+    ok?: boolean;
+}) {
     return (
         <label className={cl("frpc-field", def.full && "full")}>
             <span className="frpc-label">
                 {def.label}
                 {def.required && <span className="frpc-req" aria-hidden="true">*</span>}
             </span>
-            <BlurInput initialValue={value} placeholder={def.ph} onCommit={onCommit} mono={def.mono} ok={ok} type={def.key === "url" || def.key === "track" ? "url" : "text"} />
+            <BlurInput initialValue={value} placeholder={def.ph} onCommit={onCommit} onDraft={onDraft} mono={def.mono} ok={ok} type={def.key === "url" || def.key === "track" ? "url" : "text"} />
         </label>
     );
 }
@@ -958,13 +989,21 @@ function assetUrl(key: string | undefined, appId?: string): string | undefined {
     return undefined;
 }
 
+// Brouillons de l'éditeur : ce qui est tapé mais pas encore envoyé.
+// Clés = champ du profil, ou « btn:<id>:text|url » pour les boutons.
+type Drafts = Record<string, string>;
+
 // La carte telle que les autres la voient. Lit l'activité réellement
-// envoyée (lastActs) quand le profil est actif, sinon les champs du profil.
-function Preview({ preset, p, now }: { preset: PresetKey; p: Profile; now: number; }) {
+// envoyée (lastActs) quand le profil est actif, sinon les champs du profil,
+// et par-dessus ce qui est en train d'être tapé (mise à jour en direct).
+function Preview({ preset, p, now, draft }: { preset: PresetKey; p: Profile; now: number; draft: Drafts; }) {
     const act = p.enabled ? lastActs.get(preset) : undefined;
     const live = !!act;
+    const has = (k: string) => draft[k] !== undefined;
     const type: ActivityType = act?.type ?? typeOf(preset, p);
-    const name = String(act?.name ?? baseName(preset, p)).replace(/​/g, "");
+    const name = has("name")
+        ? cut(baseName(preset, { ...p, name: draft.name }), 120)
+        : String(act?.name ?? baseName(preset, p)).replace(/​/g, "");
     const platform = CONSOLE_PLATFORM[preset];
     const meta = PRESET_META[preset];
 
@@ -975,8 +1014,8 @@ function Preview({ preset, p, now }: { preset: PresetKey; p: Profile; now: numbe
     else if (platform === "ps5") header = "Joue sur PS5";
     else if (platform === "xbox") header = "Joue sur Xbox";
 
-    const details: string = act?.details ?? p.details;
-    const state: string = act?.state ?? p.state;
+    const details: string = has("details") ? cut(draft.details, 128) : act?.details ?? p.details;
+    const state: string = has("state") ? cut(draft.state, 128) : act?.state ?? p.state;
     const isSpotify = preset === "spotify";
     const lines = isSpotify
         ? [details || "Morceau", state && `par ${state}`, p.sp?.albumName && `sur ${p.sp.albumName}`]
@@ -991,7 +1030,20 @@ function Preview({ preset, p, now }: { preset: PresetKey; p: Profile; now: numbe
     const consoleArt = consoleLogo ? platformIcon(preset, platform === "xbox" ? "customPNG" : "lightPNG") : undefined;
     const showSmall = small && !(consoleLogo && platform === "xbox");
 
-    const ts = act?.timestamps;
+    // Temps en cours de frappe : chrono simulé depuis le début de la saisie
+    const draftAnchor = React.useRef<number | undefined>(undefined);
+    let ts: any = act?.timestamps;
+    if (has("elapsed") || has("duration")) {
+        const anchor = draftAnchor.current ??= now;
+        const dur = parseTime(draft.duration ?? p.duration) || (preset === "spotify" ? 180_000 : 0);
+        const elapsed = dur > 0 ? Math.min(parseTime(draft.elapsed ?? p.elapsed), dur) : parseTime(draft.elapsed ?? p.elapsed);
+        const start = anchor - elapsed;
+        ts = dur > 0
+            ? { start, end: start + dur, isCountDown: type !== ActivityType.LISTENING && start + dur > anchor }
+            : elapsed > 0 || settings.store.sinceNow ? { start } : undefined;
+    } else {
+        draftAnchor.current = undefined;
+    }
     const bar = (type === ActivityType.LISTENING || type === ActivityType.WATCHING) && ts?.start != null && ts?.end != null;
     let timer: { text: string; countdown: boolean; } | null = null;
     if (!bar && ts?.start != null) {
@@ -1001,9 +1053,14 @@ function Preview({ preset, p, now }: { preset: PresetKey; p: Profile; now: numbe
             : { text: `${fmtClock((ts.isCountDown || ts.end == null ? now : Math.min(ts.end, now)) - ts.start)} écoulé`, countdown };
     }
 
+    // Mêmes règles que buildActivity (texte non vide, lien ≤ 512, 2 max, 32 car.)
     const buttons: string[] = isSpotify
         ? ["Écouter ensemble", "Écouter sur Spotify"]
-        : act ? (act.buttons ?? []) : p.buttons.filter(b => b.text.trim()).map(b => b.text.trim()).slice(0, MAX_BUTTONS);
+        : p.buttons
+            .map(b => ({ text: (draft[`btn:${b.id}:text`] ?? b.text).trim(), url: draft[`btn:${b.id}:url`] ?? b.url }))
+            .filter(b => b.text && (httpUrl(b.url) || "x").length <= 512)
+            .slice(0, MAX_BUTTONS)
+            .map(b => cut(b.text, 32));
 
     return (
         <section className="frpc-preview" aria-label="Aperçu">
@@ -1048,7 +1105,7 @@ function Preview({ preset, p, now }: { preset: PresetKey; p: Profile; now: numbe
                     </div>
                 )}
                 {buttons.length > 0 && (
-                    <div className="frpc-card-btns">{buttons.map(b => <span key={b}>{b}</span>)}</div>
+                    <div className="frpc-card-btns">{buttons.map((b, i) => <span key={i}>{b}</span>)}</div>
                 )}
             </div>
         </section>
@@ -1057,10 +1114,17 @@ function Preview({ preset, p, now }: { preset: PresetKey; p: Profile; now: numbe
 
 // Boutons perso (max 2). Modifs par id : supprimer une ligne ne décale
 // pas les saisies en cours.
-function ButtonsSection({ preset, p, onChange }: { preset: PresetKey; p: Profile; onChange(): void; }) {
-    const edit = (id: string, key: "text" | "url", v: string) => {
+function ButtonsSection({ preset, p, onChange, setDraft }: {
+    preset: PresetKey;
+    p: Profile;
+    onChange(): void;
+    setDraft(key: string, v: string | undefined): void;
+}) {
+    const edit = async (id: string, key: "text" | "url", v: string) => {
         const b = getProfiles()[preset].buttons.find(x => x.id === id);
-        if (b) { b[key] = v; applyAll(); onChange(); }
+        if (b) { b[key] = v; await applyAll(); }
+        setDraft(`btn:${id}:${key}`, undefined);
+        onChange();
     };
     const hasBtn = p.buttons.some(b => b.text.trim());
     return (
@@ -1071,8 +1135,10 @@ function ButtonsSection({ preset, p, onChange }: { preset: PresetKey; p: Profile
             </div>
             {p.buttons.map(b => (
                 <div key={b.id} className="frpc-btn-row">
-                    <BlurInput label="Texte du bouton" placeholder="Texte (32 max)" maxLength={32} initialValue={b.text} onCommit={v => edit(b.id, "text", v)} />
-                    <BlurInput label="Lien du bouton" type="url" placeholder="https://..." initialValue={b.url} onCommit={v => edit(b.id, "url", v)} />
+                    <BlurInput label="Texte du bouton" placeholder="Texte (32 max)" maxLength={32} initialValue={b.text}
+                        onCommit={v => edit(b.id, "text", v)} onDraft={v => setDraft(`btn:${b.id}:text`, v)} />
+                    <BlurInput label="Lien du bouton" type="url" placeholder="https://..." initialValue={b.url}
+                        onCommit={v => edit(b.id, "url", v)} onDraft={v => setDraft(`btn:${b.id}:url`, v)} />
                     <button type="button" className="frpc-btn frpc-icon-btn" aria-label="Retirer ce bouton"
                         onClick={() => {
                             const list = getProfiles()[preset].buttons;
@@ -1106,7 +1172,7 @@ async function commitField(preset: PresetKey, key: FieldKey, v: string) {
     if ((key === "image" || key === "smallImage") && isSpotifyPageLink(v))
         await convertSpotifyImage(preset, key, v);
     const timeField = key === "elapsed" || key === "duration";
-    applyAll(false, timeField ? preset : undefined);
+    await applyAll(false, timeField ? preset : undefined);
 }
 
 function toggleProfile(preset: PresetKey) {
@@ -1238,9 +1304,23 @@ function ProfileEditor({ preset, all, now, onChange }: {
     const p: Profile = all[preset] ?? makeProfile();
     const meta = PRESET_META[preset];
     const on = (k: PresetKey) => all[k]?.enabled;
-    const commit = (key: FieldKey) => async (v: string) => { await commitField(preset, key, v); onChange(); };
+    // Ce qui est tapé mais pas encore envoyé : l'aperçu le montre en direct.
+    // Effacé une fois la nouvelle activité prête, pour ne jamais clignoter.
+    const [draft, setDrafts] = useState<Drafts>({});
+    const setDraft = (key: string, v: string | undefined) => setDrafts(d => {
+        if (d[key] === v) return d;
+        const next = { ...d };
+        if (v === undefined) delete next[key];
+        else next[key] = v;
+        return next;
+    });
+    const commit = (key: FieldKey) => async (v: string) => {
+        await commitField(preset, key, v);
+        setDraft(key, undefined);
+        onChange();
+    };
     const field = (def: FieldDef) => (
-        <Field key={def.key} def={def} value={(p[def.key] as string) ?? ""} onCommit={commit(def.key)} />
+        <Field key={def.key} def={def} value={(p[def.key] as string) ?? ""} onCommit={commit(def.key)} onDraft={v => setDraft(def.key, v)} />
     );
 
     const sameTwitchName = (preset === "twitch" || preset === "watching") && on("twitch") && on("watching") && baseName("twitch", all.twitch) === "Twitch";
@@ -1250,7 +1330,7 @@ function ProfileEditor({ preset, all, now, onChange }: {
 
     return (
         <div className="frpc-main">
-            <Preview preset={preset} p={p} now={now} />
+            <Preview preset={preset} p={p} now={now} draft={draft} />
 
             {CONSOLES.includes(preset) && (
                 <div className="frpc-seg" role="group" aria-label="Mode">
@@ -1296,7 +1376,7 @@ function ProfileEditor({ preset, all, now, onChange }: {
                 <p className="frpc-hint">{meta.mediaHint}</p>
             </section>
 
-            {preset !== "spotify" && <ButtonsSection preset={preset} p={p} onChange={onChange} />}
+            {preset !== "spotify" && <ButtonsSection preset={preset} p={p} onChange={onChange} setDraft={setDraft} />}
 
             {preset !== "spotify" && (
                 <details className="frpc-details" open={dupAppId || undefined}>

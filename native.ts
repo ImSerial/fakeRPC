@@ -82,6 +82,54 @@ export async function fetchSpotifyImage(_: unknown, url: string): Promise<{ hash
     }
 }
 
+// Toutes les balises <meta> d'une page, quel que soit l'ordre des attributs
+function metaMap(html: string): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const tag of html.match(/<meta\b[^>]*>/gi) ?? []) {
+        const attr = (n: string) => tag.match(new RegExp(`\\b${n}\\s*=\\s*("([^"]*)"|'([^']*)')`, "i"));
+        const key = attr("property") ?? attr("name");
+        const val = attr("content");
+        if (!key || !val) continue;
+        const k = (key[2] ?? key[3]).toLowerCase();
+        if (!out.has(k)) out.set(k, decode(val[2] ?? val[3]));
+    }
+    return out;
+}
+
+// N'importe quel lien d'image : un lien direct est gardé tel quel ; un lien
+// de page (gyazo, ibb.co, prnt.sc, tenor, pinterest, imgur...) donne son
+// image principale (og:image), comme quand Discord affiche l'aperçu d'un lien.
+export async function resolveImageUrl(_: unknown, url: string): Promise<{ url: string; } | { error: string; }> {
+    try {
+        url = url.trim();
+        if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+        const res = await fetch(url, {
+            redirect: "follow",
+            headers: { "User-Agent": BOT_UA, "Accept": "text/html,image/*;q=0.9,*/*;q=0.8" }
+        });
+        if (!res.ok) return { error: `le site a répondu ${res.status}` };
+        const type = (res.headers.get("content-type") ?? "").toLowerCase();
+        if (type.startsWith("image/")) {
+            res.body?.cancel().catch(() => { });
+            return { url: res.url };
+        }
+        if (!type.includes("html")) return { error: "ce lien n'est ni une image ni une page" };
+        const html = (await res.text()).slice(0, 1_000_000);
+        const meta = metaMap(html);
+        const found = [
+            meta.get("og:image:secure_url"), meta.get("og:image"), meta.get("og:image:url"),
+            meta.get("twitter:image"), meta.get("twitter:image:src"),
+            html.match(/<link\b[^>]*rel=["']image_src["'][^>]*href=["']([^"']+)["']/i)?.[1]
+        ].filter((x): x is string => !!x).map(x => new URL(decode(x), res.url).href);
+        if (!found.length) return { error: "aucune image trouvée sur cette page" };
+        // Discord limite l'asset à 313 caractères (« mp:external/<hash>/ »
+        // compris) : on prend la première image au lien assez court.
+        return { url: found.find(x => x.length <= 250) ?? found[0] };
+    } catch (e) {
+        return { error: String(e) };
+    }
+}
+
 export async function fetchSpotifyTrack(_: unknown, trackId: string): Promise<SpotifyTrackMeta | { error: string; }> {
     if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return { error: "ID de morceau invalide" };
     try {

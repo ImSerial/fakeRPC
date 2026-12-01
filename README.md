@@ -21,7 +21,8 @@ Tous les profils peuvent être actifs en même temps. Ils reviennent tout seuls 
 - Spotify : un vrai lien de morceau est obligatoire. Titre, artistes, album, pochette et durée sont lus sur open.spotify.com. Pas de boutons, comme le vrai.
 - Sauvegardes par profil : plusieurs versions (jeux, morceaux, streams), chargées en un clic.
 - Jusqu'à 2 boutons par carte (sauf Spotify).
-- Images par lien direct (imgur, Discord...) ou pochette Spotify.
+- Images de n'importe quel site : lien direct, ou lien de page (Tenor, Giphy, Gyazo...), l'image principale est retrouvée toute seule. Ou pochette Spotify.
+- L'aperçu se met à jour pendant que tu tapes.
 - Diagnostic : suit chaque carte de ton Discord jusqu'au serveur.
 
 ## Installation
