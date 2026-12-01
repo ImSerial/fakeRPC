@@ -125,6 +125,20 @@ interface Profile {
 
 // Discord n'accepte que 2 boutons max par activité
 const MAX_BUTTONS = 2;
+// Pas plus de 3 activités en même temps (choix du user)
+const MAX_ACTIVE = 3;
+
+const activeCount = () => PRESETS.filter(k => getProfiles()[k]?.enabled).length;
+
+// Anciennes sauvegardes avec plus de 3 profils actifs : on garde les 3
+// premiers dans l'ordre de la liste
+function enforceMaxActive() {
+    const profiles = getProfiles();
+    const on = PRESETS.filter(k => profiles[k]?.enabled);
+    if (on.length <= MAX_ACTIVE) return;
+    for (const k of on.slice(MAX_ACTIVE)) profiles[k].enabled = false;
+    showToast({ text: `FakeRPC : ${MAX_ACTIVE} activités max en même temps, les autres ont été désactivées.`, variant: "critical" });
+}
 
 const makeProfile = (url = ""): Profile => ({
     enabled: false,
@@ -1263,6 +1277,10 @@ function toggleProfile(preset: PresetKey) {
         showToast({ text: "Colle d'abord un vrai lien de morceau Spotify (open.spotify.com/track/...).", variant: "critical" });
         return;
     }
+    if (!p.enabled && activeCount() >= MAX_ACTIVE) {
+        showToast({ text: `${MAX_ACTIVE} activités max en même temps : désactive-en une d'abord.`, variant: "critical" });
+        return;
+    }
     p.enabled = !p.enabled;
     if (preset === "spotify") resetSpotifyLevel();
     applyAll(false, preset);
@@ -1546,6 +1564,7 @@ function Editor() {
     }, []);
 
     const active = PRESETS.filter(k => all[k]?.enabled).length;
+    const full = active >= MAX_ACTIVE;
     const playing = PRESETS.filter(k => all[k]?.enabled && typeOf(k, all[k]) === ActivityType.PLAYING);
 
     return (
@@ -1556,7 +1575,7 @@ function Editor() {
                     <h2 className="frpc-title">FakeRPC</h2>
                 </div>
                 <div className="frpc-head-actions">
-                    <span className="frpc-pill"><span className={cl("frpc-dot", !active && "off")} />{active} {active > 1 ? "actives" : "active"}</span>
+                    <span className="frpc-pill"><span className={cl("frpc-dot", !active && "off")} />{active} / {MAX_ACTIVE} {active > 1 ? "actives" : "active"}</span>
                     {view === "profils" && (
                         <button type="button" className="frpc-btn" onClick={() => setView("diag")}><IconPulse /> Diagnostic</button>
                     )}
@@ -1583,7 +1602,9 @@ function Editor() {
                                             <PresetLogo preset={k} />
                                             <span className="frpc-row-text">
                                                 <span className="frpc-row-name">{m.label}</span>
-                                                <span className={cl("frpc-row-kind", locked && "need")}>{locked ? "Lien requis" : kindLabel(k, p)}</span>
+                                                <span className={cl("frpc-row-kind", (locked || (full && !p.enabled)) && "need")}>
+                                                    {locked ? "Lien requis" : full && !p.enabled ? `Max ${MAX_ACTIVE} actives` : kindLabel(k, p)}
+                                                </span>
                                             </span>
                                         </button>
                                         <Switch on={p.enabled} label={`${p.enabled ? "Désactiver" : "Activer"} ${m.label}`}
@@ -1591,7 +1612,7 @@ function Editor() {
                                     </div>
                                 );
                             })}
-                            <p className="frpc-rail-note">Chaque carte garde un nom différent : Discord fusionne celles qui portent le même.</p>
+                            <p className="frpc-rail-note">{MAX_ACTIVE} activités max en même temps. Chaque carte garde un nom différent : Discord fusionne celles qui portent le même.</p>
                         </nav>
                         <ProfileEditor key={sel} preset={sel} all={all} now={now} onChange={bump} />
                     </div>
@@ -1655,6 +1676,7 @@ export default definePlugin({
 
     start() {
         ensureActivitySharing();
+        enforceMaxActive();
         applyAll(true);
     },
 

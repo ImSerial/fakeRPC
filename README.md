@@ -13,7 +13,7 @@ Userplugin Vencord / Equicord : une Rich Presence factice, multi-profils, qui re
 | Xbox | « Joue sur Xbox » ou « En direct » |
 | Personnalisé | « Joue » |
 
-Tous les profils peuvent être actifs en même temps. Ils reviennent tout seuls au redémarrage.
+Jusqu'à 3 profils actifs en même temps. Ils reviennent tout seuls au redémarrage.
 
 ## Fonctions
 
