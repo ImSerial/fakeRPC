@@ -130,6 +130,35 @@ export async function resolveImageUrl(_: unknown, url: string): Promise<{ url: s
     }
 }
 
+// Image du PC → lien public. Discord n'affiche dans une activité que des
+// images en ligne : on les héberge sur catbox.moe (gratuit, sans compte,
+// liens permanents). Attention : l'image devient publique via son lien.
+const UPLOAD_TYPES = /^image\/(png|jpeg|gif|webp)$/;
+const MAX_UPLOAD = 10 * 1024 * 1024;
+
+export async function uploadImage(_: unknown, bytes: Uint8Array, name: string, type: string): Promise<{ url: string; } | { error: string; }> {
+    try {
+        if (!bytes?.byteLength) return { error: "fichier vide" };
+        if (bytes.byteLength > MAX_UPLOAD) return { error: "fichier trop lourd (10 Mo max)" };
+        if (!UPLOAD_TYPES.test(type)) return { error: "format non pris en charge (png, jpg, gif ou webp)" };
+        const form = new FormData();
+        form.append("reqtype", "fileupload");
+        // Copie dans un tampon propre (les octets arrivent par l'IPC d'Electron)
+        form.append("fileToUpload", new Blob([new Uint8Array(bytes)], { type }), (name || "image").replace(/[^\w.-]/g, "_"));
+        const res = await fetch("https://catbox.moe/user/api.php", {
+            method: "POST",
+            body: form,
+            headers: { "User-Agent": "FakeRPC (Vencord userplugin)" }
+        });
+        const text = (await res.text()).trim();
+        if (!res.ok || !/^https:\/\/files\.catbox\.moe\/[\w.-]+$/.test(text))
+            return { error: `l'hébergeur a répondu « ${text.slice(0, 100) || res.status} »` };
+        return { url: text };
+    } catch (e) {
+        return { error: String(e) };
+    }
+}
+
 export async function fetchSpotifyTrack(_: unknown, trackId: string): Promise<SpotifyTrackMeta | { error: string; }> {
     if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return { error: "ID de morceau invalide" };
     try {

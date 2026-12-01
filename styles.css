@@ -383,6 +383,33 @@
     border-color: color-mix(in srgb, var(--frpc-ok) 55%, transparent);
 }
 
+/* Champ image + bouton d'import */
+.frpc-input-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 40px;
+    gap: 6px;
+}
+
+.frpc-input-row > .frpc-btn {
+    min-height: 40px;
+}
+
+.frpc-spin {
+    animation: frpc-spin .8s linear infinite;
+}
+
+@keyframes frpc-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .frpc-spin {
+        animation: none;
+    }
+}
+
 .frpc-hint {
     margin: 0;
     font-size: 12px;

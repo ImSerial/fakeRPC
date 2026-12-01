@@ -33,6 +33,21 @@ import managedStyle from "./styles.css?managed";
 // Partie native (fetch sans CORS). Absente sur la version web de Vencord.
 const Native = (VencordNative?.pluginHelpers?.FakeRPC ?? null) as PluginNative<typeof import("./native")> | null;
 
+// La partie native ne se recharge qu'au lancement COMPLET de Discord (pas
+// avec Ctrl+R) : après une mise à jour, une fonction peut manquer. On ne
+// plante jamais pour ça, on prévient une seule fois.
+let warnedStaleNative = false;
+function nativeFn<K extends keyof NonNullable<typeof Native>>(name: K): NonNullable<typeof Native>[K] | null {
+    const fn = (Native as any)?.[name];
+    if (typeof fn === "function") return fn;
+    if (Native && !warnedStaleNative) {
+        warnedStaleNative = true;
+        console.warn(`[FakeRPC] partie native trop ancienne (${String(name)} absente) : redémarre complètement Discord`);
+        showToast({ text: "FakeRPC a été mis à jour : quitte complètement Discord (icône près de l'horloge > Quitter) puis relance-le.", variant: "critical" });
+    }
+    return null;
+}
+
 const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame")!;
 
 const LocalActivityStore = findStoreLazy("LocalActivityStore");
@@ -361,13 +376,20 @@ async function getAsset(key: string, appId: string): Promise<string | undefined>
     let url = directImageUrl(original);
     if (/^https?:\/\//i.test(url)) {
         warnExpiring(url);
-        if (Native && !/^https:\/\/i\.imgur\.com\//i.test(url)) {
-            const res = await Native.resolveImageUrl(url);
-            if ("error" in res) {
-                imageFailed(original, res.error);
-                return undefined;
+        // Partie native trop ancienne : on garde le lien tel quel
+        const resolveImage = /^https:\/\/i\.imgur\.com\//i.test(url) ? null : nativeFn("resolveImageUrl");
+        if (resolveImage) {
+            // Une image qui rate ne doit jamais faire tomber toute la carte
+            try {
+                const res = await resolveImage(url);
+                if ("error" in res) {
+                    imageFailed(original, res.error);
+                    return undefined;
+                }
+                url = res.url;
+            } catch (e) {
+                console.warn("[FakeRPC] résolution d'image", e);
             }
-            url = res.url;
         }
     }
     try {
@@ -850,6 +872,8 @@ const IconChevron = () => <svg {...svgProps}><path d="m6 9 6 6 6-6" /></svg>;
 const IconBack = () => <svg {...svgProps}><path d="M15 18l-6-6 6-6" /></svg>;
 const IconRefresh = () => <svg {...svgProps}><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>;
 const IconPlus = () => <svg {...svgProps}><path d="M12 5v14M5 12h14" /></svg>;
+const IconUpload = () => <svg {...svgProps}><path d="M12 15V4M7 9l5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4" /></svg>;
+const IconSpinner = () => <svg {...svgProps} className="frpc-spin"><path d="M21 12a9 9 0 1 1-6.2-8.6" /></svg>;
 const IconGamepad = () => <svg {...svgProps}><path d="M6 11h4M8 9v4M15 12h.01M18 10h.01" /><path d="M17.3 5H6.7a4 4 0 0 0-4 3.6l-.6 5.6A3 3 0 0 0 7.3 16l1.4-1.4A2 2 0 0 1 10.1 14h3.8a2 2 0 0 1 1.4.6l1.4 1.4a3 3 0 0 0 5.2-1.8l-.6-5.6A4 4 0 0 0 17.3 5z" /></svg>;
 
 // Vrais logos : ceux que Discord embarque (Paramètres › Connexions), via
@@ -932,6 +956,38 @@ function BlurInput({ initialValue, placeholder, onCommit, onDraft, mono, ok, lab
     );
 }
 
+// Choix d'un fichier image sur le PC (null si annulé)
+function pickImageFile(): Promise<File | null> {
+    return new Promise(resolve => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/png,image/jpeg,image/gif,image/webp";
+        input.onchange = () => resolve(input.files?.[0] ?? null);
+        input.addEventListener("cancel", () => resolve(null));
+        input.click();
+    });
+}
+
+// Image du PC → lien public (catbox.moe, via native.ts), utilisable par Discord
+async function uploadFromPc(file: File): Promise<string | null> {
+    const upload = nativeFn("uploadImage");
+    if (!upload) {
+        if (!Native) showToast({ text: "Import impossible ici (partie native absente).", variant: "critical" });
+        return null;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+        showToast({ text: "Image trop lourde : 10 Mo maximum.", variant: "critical" });
+        return null;
+    }
+    const res = await upload(new Uint8Array(await file.arrayBuffer()), file.name, file.type);
+    if ("error" in res) {
+        showToast({ text: `Import raté : ${res.error}`, variant: "critical" });
+        return null;
+    }
+    showToast({ text: "Image mise en ligne.", variant: "success" });
+    return res.url;
+}
+
 function Field({ def, value, onCommit, onDraft, ok }: {
     def: FieldDef;
     value: string;
@@ -939,13 +995,39 @@ function Field({ def, value, onCommit, onDraft, ok }: {
     onDraft?(v: string | undefined): void;
     ok?: boolean;
 }) {
+    const [busy, setBusy] = useState(false);
+    const isImage = def.key === "image" || def.key === "smallImage";
+    const input = <BlurInput initialValue={value} placeholder={def.ph} onCommit={onCommit} onDraft={onDraft} mono={def.mono} ok={ok} type={def.key === "url" || def.key === "track" ? "url" : "text"} />;
     return (
         <label className={cl("frpc-field", def.full && "full")}>
             <span className="frpc-label">
                 {def.label}
                 {def.required && <span className="frpc-req" aria-hidden="true">*</span>}
             </span>
-            <BlurInput initialValue={value} placeholder={def.ph} onCommit={onCommit} onDraft={onDraft} mono={def.mono} ok={ok} type={def.key === "url" || def.key === "track" ? "url" : "text"} />
+            {isImage
+                ? (
+                    <div className="frpc-input-row">
+                        {input}
+                        <button type="button" className="frpc-btn frpc-icon-btn" disabled={busy}
+                            aria-label={`${def.label} : importer depuis le PC`}
+                            title="Importer depuis le PC (mise en ligne sur catbox.moe, lien public)"
+                            onClick={async e => {
+                                e.preventDefault();
+                                const file = await pickImageFile();
+                                if (!file) return;
+                                setBusy(true);
+                                try {
+                                    const url = await uploadFromPc(file);
+                                    if (url) await onCommit(url);
+                                } finally {
+                                    setBusy(false);
+                                }
+                            }}>
+                            {busy ? <IconSpinner /> : <IconUpload />}
+                        </button>
+                    </div>
+                )
+                : input}
         </label>
     );
 }
@@ -1374,6 +1456,7 @@ function ProfileEditor({ preset, all, now, onChange }: {
                 <h3 className="frpc-eyebrow">Images et temps</h3>
                 <div className="frpc-grid">{meta.media.map(field)}</div>
                 <p className="frpc-hint">{meta.mediaHint}</p>
+                <p className="frpc-hint">Le bouton à côté d'une image importe un fichier de ton PC (png, jpg, gif, webp, 10 Mo max) : il est mis en ligne sur catbox.moe, avec un lien public et permanent.</p>
             </section>
 
             {preset !== "spotify" && <ButtonsSection preset={preset} p={p} onChange={onChange} setDraft={setDraft} />}

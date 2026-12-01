@@ -22,6 +22,7 @@ Tous les profils peuvent être actifs en même temps. Ils reviennent tout seuls 
 - Sauvegardes par profil : plusieurs versions (jeux, morceaux, streams), chargées en un clic.
 - Jusqu'à 2 boutons par carte (sauf Spotify).
 - Images de n'importe quel site : lien direct, ou lien de page (Tenor, Giphy, Gyazo...), l'image principale est retrouvée toute seule. Ou pochette Spotify.
+- Import d'images depuis ton PC (png, jpg, gif, webp, 10 Mo max) : elles sont mises en ligne sur catbox.moe, avec un lien public et permanent, car Discord n'affiche que des images en ligne.
 - L'aperçu se met à jour pendant que tu tapes.
 - Diagnostic : suit chaque carte de ton Discord jusqu'au serveur.
 
